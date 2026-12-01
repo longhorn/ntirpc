@@ -489,8 +489,11 @@ svc_dg_destroy_task(struct work_pool_entry *wpe)
 
 	if (xp_refcnt > 0) {
 		/* instead of nanosleep */
-		work_pool_submit(&svc_work_pool, &(rec->ioq.ioq_wpe));
-		return;
+		if (likely(work_pool_submit(&svc_work_pool,
+					    &(rec->ioq.ioq_wpe)) == 0))
+			return;
+		while (atomic_fetch_int32_t(&rec->xprt.xp_refcnt) > 0)
+			sched_yield();
 	} else if (unlikely(xp_refcnt < 0)) {
 		__warnx(TIRPC_DEBUG_FLAG_ERROR,
 			"%s() negative refcnt: %p fd %d xp_refcnt %" PRId32,
@@ -504,8 +507,9 @@ svc_dg_destroy_task(struct work_pool_entry *wpe)
 	    && rec->xprt.xp_fd != RPC_ANYFD) {
 		(void)close(rec->xprt.xp_fd);
 		rec->xprt.xp_fd = RPC_ANYFD;
-		if (rec->xprt.xp_fd_send != RPC_ANYFD)
-			close(rec->xprt.xp_fd_send);
+	}
+	if (rec->xprt.xp_fd_send != RPC_ANYFD) {
+		close(rec->xprt.xp_fd_send);
 		rec->xprt.xp_fd_send = RPC_ANYFD;
 	}
 
@@ -554,7 +558,12 @@ svc_dg_destroy_it(SVCXPRT *xprt, u_int flags, const char *tag, const int line)
 	}
 
 	REC_XPRT(xprt)->ioq.ioq_wpe.fun = svc_dg_destroy_task;
-	work_pool_submit(&svc_work_pool, &(REC_XPRT(xprt)->ioq.ioq_wpe));
+	if (unlikely(work_pool_submit(&svc_work_pool,
+				      &(REC_XPRT(xprt)->ioq.ioq_wpe)) != 0)) {
+		while (atomic_fetch_int32_t(&xprt->xp_refcnt) > 0)
+			sched_yield();
+		svc_dg_destroy_task(&(REC_XPRT(xprt)->ioq.ioq_wpe));
+	}
 }
 
 extern mutex_t ops_lock;

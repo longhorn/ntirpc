@@ -37,6 +37,7 @@
  * and a record/tcp stream.
  */
 #include <sys/cdefs.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #ifdef RPC_VSOCK
 #include <linux/vm_sockets.h>
@@ -399,6 +400,12 @@ svc_fd_ncreatef(const int fd, const u_int sendsize, const u_int recvsize,
 		return (NULL);
 	}
 
+	if (si.si_proto == IPPROTO_TCP) {
+		int one = 1;
+		(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+				 &one, sizeof(one));
+	}
+
 	__rpc_address_setup(&xprt->xp_remote);
 	rc = getpeername(fd, xprt->xp_remote.nb.buf, &xprt->xp_remote.nb.len);
 	if (rc < 0) {
@@ -616,8 +623,11 @@ svc_vc_destroy_task(struct work_pool_entry *wpe)
 
 	if (xp_refcnt > 0) {
 		/* instead of nanosleep */
-		work_pool_submit(&svc_work_pool, &(rec->ioq.ioq_wpe));
-		return;
+		if (likely(work_pool_submit(&svc_work_pool,
+					    &(rec->ioq.ioq_wpe)) == 0))
+			return;
+		while (atomic_fetch_int32_t(&rec->xprt.xp_refcnt) > 0)
+			sched_yield();
 	} else if (unlikely(xp_refcnt < 0)) {
 		__warnx(TIRPC_DEBUG_FLAG_ERROR,
 			"%s() negative refcnt: %p fd %d xp_refcnt %" PRId32,
@@ -673,10 +683,10 @@ svc_vc_destroy_task(struct work_pool_entry *wpe)
 		}
 		(void)close(rec->xprt.xp_fd);
 		rec->xprt.xp_fd = RPC_ANYFD;
-		if (rec->xprt.xp_fd_send != RPC_ANYFD) {
-			(void)close(rec->xprt.xp_fd_send);
-			rec->xprt.xp_fd_send = RPC_ANYFD;
-		}
+	}
+	if (rec->xprt.xp_fd_send != RPC_ANYFD) {
+		(void)close(rec->xprt.xp_fd_send);
+		rec->xprt.xp_fd_send = RPC_ANYFD;
 	}
 
 	if (rec->xprt.xp_tp)
@@ -720,7 +730,12 @@ svc_vc_destroy_it(SVCXPRT *xprt, u_int flags, const char *tag, const int line)
 	}
 
 	REC_XPRT(xprt)->ioq.ioq_wpe.fun = svc_vc_destroy_task;
-	work_pool_submit(&svc_work_pool, &(REC_XPRT(xprt)->ioq.ioq_wpe));
+	if (unlikely(work_pool_submit(&svc_work_pool,
+				      &(REC_XPRT(xprt)->ioq.ioq_wpe)) != 0)) {
+		while (atomic_fetch_int32_t(&xprt->xp_refcnt) > 0)
+			sched_yield();
+		svc_vc_destroy_task(&(REC_XPRT(xprt)->ioq.ioq_wpe));
+	}
 }
 
 extern mutex_t ops_lock;
@@ -1190,6 +1205,44 @@ static enum haproxy_ret_code handle_haproxy_header(SVCXPRT *xprt)
 	return handle_haproxy_header_cmd_v2_proxy(xprt, &s);
 }
 
+#define SVC_VC_RECV_BATCH_MAX_BYTES (128 * 1024)
+
+static inline int
+svc_vc_recv_batch_limit(SVCXPRT *xprt)
+{
+	uint32_t avg = __atomic_load_n(&VC_DR(REC_XPRT(xprt))->sx_reply_avg,
+				       __ATOMIC_RELAXED);
+
+	return avg <= SVC_VC_RECV_BATCH_MAX_BYTES ? 16 : 4;
+}
+
+static void
+svc_vc_request_task(struct work_pool_entry *wpe)
+{
+	struct xdr_ioq *xioq = opr_containerof(wpe, struct xdr_ioq, ioq_wpe);
+	SVCXPRT *xprt = &xioq->rec->xprt;
+
+	(void)svc_request(xprt, xioq->xdrs);
+	SVC_RELEASE(xprt, SVC_RELEASE_FLAG_NONE);
+}
+
+static inline bool
+svc_vc_bytes_ready(int fd, int min_bytes)
+{
+	int avail = 0;
+
+	return ioctl(fd, FIONREAD, &avail) == 0 && avail >= min_bytes;
+}
+
+static inline bool
+svc_vc_next_record_ready(SVCXPRT *xprt)
+{
+	return xprt->recv_rearm_allowed
+	    && !(atomic_fetch_uint16_t(&xprt->xp_flags)
+		 & SVC_XPRT_FLAG_DESTROYED)
+	    && svc_vc_bytes_ready(xprt->xp_fd, BYTES_PER_XDR_UNIT);
+}
+
 static enum xprt_stat
 svc_vc_recv(SVCXPRT *xprt)
 {
@@ -1201,9 +1254,13 @@ svc_vc_recv(SVCXPRT *xprt)
 	ssize_t rlen;
 	u_int flags;
 	int code;
-	bool hap_again = false;
+	bool hap_again;
+	int batched = 0;
 
 	XPRT_AUTO_TRACEPOINT(xprt, recv_start, TRACE_DEBUG, "recv_start");
+
+next_record:
+	hap_again = false;
 
 	/* no need for locking, only one svc_rqst_xprt_task() per event.
 	 * depends upon svc_rqst_rearm_events() for ordering.
@@ -1358,69 +1415,83 @@ again:
 		uv = IOQ_(TAILQ_LAST(&xioq->ioq_uv.uvqh.qh, poolq_head_s));
 		flags = uv->u.uio_flags;
 	}
+	while (xd->sx_fbtbc > 0) {
 #ifdef USE_TLS
-	rlen = svc_tls_recv(xprt, uv->v.vio_tail, xd->sx_fbtbc, MSG_DONTWAIT);
+		rlen = svc_tls_recv(xprt, uv->v.vio_tail, xd->sx_fbtbc,
+				    MSG_DONTWAIT);
 #else
-	rlen = recv(xprt->xp_fd, uv->v.vio_tail, xd->sx_fbtbc, MSG_DONTWAIT);
+		rlen = recv(xprt->xp_fd, uv->v.vio_tail, xd->sx_fbtbc,
+			    MSG_DONTWAIT);
 #endif
+		if (unlikely(rlen < 0)) {
+			code = errno;
+			if (code == EINTR)
+				continue;
 
-	if (unlikely(rlen < 0)) {
-		code = errno;
-
-		if (code == EAGAIN || code == EWOULDBLOCK) {
-			__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-				"%s: %p fd %d recv errno %d (try again) - clientip: %s:%u",
-				__func__, xprt, xprt->xp_fd, code, xprt->xp_clnt_addr, xprt->xp_clnt_port);
-			if (unlikely(svc_rqst_rearm_events(
+			if (code == EAGAIN || code == EWOULDBLOCK) {
+				__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
+					"%s: %p fd %d recv errno %d (try again) - clientip: %s:%u",
+					__func__, xprt, xprt->xp_fd, code,
+					xprt->xp_clnt_addr, xprt->xp_clnt_port);
+				if (unlikely(svc_rqst_rearm_events(
 						xprt,
 						SVC_XPRT_FLAG_ADDED_RECV))) {
-				__warnx(TIRPC_DEBUG_FLAG_ERROR,
-					"%s: %p fd %d svc_rqst_rearm_events failed (will set dead) - clientip: %s:%u",
-					__func__, xprt, xprt->xp_fd, xprt->xp_clnt_addr, xprt->xp_clnt_port);
-				SVC_DESTROY(xprt);
-				code = EINVAL;
-			}
+					__warnx(TIRPC_DEBUG_FLAG_ERROR,
+						"%s: %p fd %d svc_rqst_rearm_events failed (will set dead) - clientip: %s:%u",
+						__func__, xprt, xprt->xp_fd,
+						xprt->xp_clnt_addr,
+						xprt->xp_clnt_port);
+					SVC_DESTROY(xprt);
+					code = EINVAL;
+				}
 
-			XPRT_AUTO_TRACEPOINT(xprt, recv_eagin2,
-					TRACE_DEBUG, "recv got EAGIN");
+				XPRT_AUTO_TRACEPOINT(xprt, recv_eagin2,
+						TRACE_DEBUG, "recv got EAGIN");
+
+				return SVC_STAT(xprt);
+			}
+			__warnx(TIRPC_DEBUG_FLAG_ERROR,
+				"%s: %p fd %d recv errno %d (will set dead) - clientip: %s:%u",
+				__func__, xprt, xprt->xp_fd, code,
+				xprt->xp_clnt_addr, xprt->xp_clnt_port);
+			SVC_DESTROY(xprt);
+
+			XPRT_AUTO_TRACEPOINT(xprt, recv_error,
+					TRACE_ERR, "recv got errno: {}", code);
 
 			return SVC_STAT(xprt);
 		}
-		__warnx(TIRPC_DEBUG_FLAG_ERROR,
-			"%s: %p fd %d recv errno %d (will set dead) - clientip: %s:%u",
-			__func__, xprt, xprt->xp_fd, code, xprt->xp_clnt_addr, xprt->xp_clnt_port);
-		SVC_DESTROY(xprt);
 
-		XPRT_AUTO_TRACEPOINT(xprt, recv_error,
-				TRACE_ERR, "recv got errno: {}", code);
+		if (unlikely(!rlen)) {
+			__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
+				"%s: %p fd %d recv closed (will set dead) - clientip: %s:%u",
+				__func__, xprt, xprt->xp_fd,
+				xprt->xp_clnt_addr, xprt->xp_clnt_port);
+			SVC_DESTROY(xprt);
 
-		return SVC_STAT(xprt);
-	}
+			XPRT_AUTO_TRACEPOINT(xprt, recv_closed,
+					TRACE_INFO, "recv closed");
 
-	if (unlikely(!rlen)) {
+			return SVC_STAT(xprt);
+		}
+
+		XPRT_AUTO_TRACEPOINT(xprt, recv_bytes,
+			TRACE_DEBUG, "recv {} bytes in sx_fbtbc: {}", rlen,
+				xd->sx_fbtbc);
+
+		uv->v.vio_tail += rlen;
+		xd->sx_fbtbc -= rlen;
+
 		__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-			"%s: %p fd %d recv closed (will set dead) - clientip: %s:%u",
-			__func__, xprt, xprt->xp_fd, xprt->xp_clnt_addr, xprt->xp_clnt_port);
-		SVC_DESTROY(xprt);
-
-		XPRT_AUTO_TRACEPOINT(xprt, recv_closed,
-				TRACE_INFO, "recv closed");
-
-		return SVC_STAT(xprt);
+			"%s: %p fd %d recv %zd, need %" PRIu32 ", flags %x",
+			__func__, xprt, xprt->xp_fd, rlen, xd->sx_fbtbc, flags);
 	}
 
-	XPRT_AUTO_TRACEPOINT(xprt, recv_bytes,
-		TRACE_DEBUG, "recv {} bytes in sx_fbtbc: {}", rlen,
-			xd->sx_fbtbc);
-
-	uv->v.vio_tail += rlen;
-	xd->sx_fbtbc -= rlen;
-
-	__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-		"%s: %p fd %d recv %zd, need %" PRIu32 ", flags %x",
-		__func__, xprt, xprt->xp_fd, rlen, xd->sx_fbtbc, flags);
-
-	if (xd->sx_fbtbc || (flags & UIO_FLAG_MORE)) {
+	if (flags & UIO_FLAG_MORE) {
+#ifndef USE_TLS
+		if (svc_vc_bytes_ready(xprt->xp_fd, BYTES_PER_XDR_UNIT))
+			goto again;
+#endif
 		if (unlikely(svc_rqst_rearm_events(xprt,
 						   SVC_XPRT_FLAG_ADDED_RECV))) {
 			__warnx(TIRPC_DEBUG_FLAG_ERROR,
@@ -1448,10 +1519,34 @@ again:
 
 	if (!is_remote_addr_set(xprt)) {
 		if (!update_and_notify_remote_address_set(xprt)) {
+			xdr_ioq_destroy(xioq, xioq->ioq_s.qsize);
 			SVC_DESTROY(xprt);
 			return SVC_STAT(xprt);
 		}
 	}
+
+#ifndef USE_TLS
+	/* Only batch-offload small/medium requests (<= 64 KiB, including 84B
+	 * 1 MiB READ args and 4K/64K WRITE args); keep 1 MiB WRITE payloads
+	 * inline on the L3-cache-hot receiving thread while another worker
+	 * concurrently receives the next record.
+	 */
+	if (batched < svc_vc_recv_batch_limit(xprt) &&
+	    xioq->ioq_uv.uvqh.qcount == 1 &&
+	    ioquv_length(IOQ_(TAILQ_FIRST(&xioq->ioq_uv.uvqh.qh))) <=
+		    SVC_VC_RECV_BATCH_MAX_BYTES &&
+	    svc_vc_next_record_ready(xprt)) {
+		xioq->rec = rec;
+		xioq->ioq_wpe.fun = svc_vc_request_task;
+		SVC_REF(xprt, SVC_REF_FLAG_NONE);
+		if (likely(work_pool_submit(&svc_work_pool,
+					    &xioq->ioq_wpe) == 0)) {
+			batched++;
+			goto next_record;
+		}
+		SVC_RELEASE(xprt, SVC_RELEASE_FLAG_NONE);
+	}
+#endif
 
 	if (unlikely(svc_rqst_rearm_events(xprt, SVC_XPRT_FLAG_ADDED_RECV))) {
 		__warnx(TIRPC_DEBUG_FLAG_ERROR,
@@ -1537,10 +1632,10 @@ svc_vc_reply(struct svc_req *req)
 	SVCXPRT *xprt = req->rq_xprt;
 	struct xdr_ioq *xioq;
 
-	/* Nb, we should probably use getpagesize() on Unix.  Need
-	 * an equivalent for Windows.
+	/* Start with a 4 KiB page for RPC/NFS reply headers (READ payloads
+	 * attach zero-copy via UIO_FLAG_REFER) and grow up to send_max.
 	 */
-	xioq = xdr_ioq_create(RPC_MAXDATA_DEFAULT,
+	xioq = xdr_ioq_create(4096,
 			      __svc_params->ioq.send_max + RPC_MAXDATA_DEFAULT,
 			      UIO_FLAG_FREE);
 
@@ -1562,6 +1657,16 @@ svc_vc_reply(struct svc_req *req)
 		return (XPRT_DIED);
 	}
 	xdr_tail_update(xioq->xdrs);
+
+	{
+		struct svc_vc_xprt *xd = VC_DR(REC_XPRT(xprt));
+		uint32_t len = XDR_GETPOS(xioq->xdrs);
+		uint32_t avg = __atomic_load_n(&xd->sx_reply_avg,
+					       __ATOMIC_RELAXED);
+
+		avg = (uint32_t)((int64_t)avg + ((int64_t)len - avg) / 8);
+		__atomic_store_n(&xd->sx_reply_avg, avg, __ATOMIC_RELAXED);
+	}
 
 	xioq->xdrs[0].x_lib[1] = (void *)req->rq_xprt;
 	svc_ioq_write_now(req->rq_xprt, xioq);

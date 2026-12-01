@@ -52,11 +52,22 @@ typedef struct rpc_dplx_lock {
 
 struct svc_rqst_rec;
 
+enum svc_send_state {
+	SVC_SEND_IDLE = 0,
+	SVC_SEND_ACTIVE,
+	SVC_SEND_WAIT_EPOLL,
+};
+
 /* new unified state */
 struct rpc_dplx_rec {
 	struct svc_xprt xprt;		/**< Transport Independent handle */
 	struct xdr_ioq ioq;
 	struct poolq_head writeq;	/**< poolq for write requests */
+	struct work_pool_entry send_wpe;
+	size_t writeq_bytes;		/**< queued unsent bytes, under writeq.qmutex */
+	enum svc_send_state send_state;	/**< send state, under writeq.qmutex */
+	bool xp_fd_send_hooked;		/**< send fd registered in epoll, under recv.lock */
+	uint8_t recv_active;		/**< atomic active SVC_RECV flag */
 	struct opr_rbtree call_replies;
 	struct opr_rbtree rdma_call_expires;	/**< call expiration tree for RDMA */
 	struct opr_rbtree_node fd_node;
@@ -73,7 +84,6 @@ struct rpc_dplx_rec {
 		struct {
 			struct epoll_event event_recv;
 			struct epoll_event event_send;
-			struct xdr_ioq *xioq_send;
 		} epoll;
 #endif
 	} ev_u;
@@ -130,6 +140,11 @@ rpc_dplx_rec_init(struct rpc_dplx_rec *rec)
 	TAILQ_INIT(&rec->writeq.qh);
 	mutex_init(&rec->writeq.qmutex, NULL);
 	rec->writeq.qcount = 0;
+	memset(&rec->send_wpe, 0, sizeof(rec->send_wpe));
+	rec->writeq_bytes = 0;
+	rec->send_state = SVC_SEND_IDLE;
+	rec->xp_fd_send_hooked = false;
+	rec->recv_active = 0;
 	/* Stop this xprt being cleaned immediately */
 	(void)clock_gettime(CLOCK_MONOTONIC_FAST, &(rec->recv.ts));
 

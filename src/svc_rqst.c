@@ -674,9 +674,8 @@ svc_rqst_unhook_events(struct rpc_dplx_rec *rec, struct svc_rqst_rec *sr_rec,
 				atomic_clear_uint16_t_bits(
 						&rec->xprt.xp_flags,
 						SVC_XPRT_FLAG_ADDED_SEND);
-				close(rec->xprt.xp_fd_send);
-				rec->xprt.xp_fd_send = -1;
 			}
+			rec->xp_fd_send_hooked = false;
 		}
 		break;
 	}
@@ -702,11 +701,15 @@ svc_rqst_rearm_events_locked(SVCXPRT *xprt, uint16_t ev_flags)
 
 	if (!xprt->recv_rearm_allowed
 	    && (ev_flags & SVC_XPRT_FLAG_ADDED_RECV)) {
+		atomic_store_uint8_t(&rec->recv_active, 0);
 		__warnx(TIRPC_DEBUG_FLAG_SVC_RQST,
 				"Failed to rearm as fd %d is suspended",
 				rec->xprt.xp_fd);
 		return 0;
 	}
+
+	if (ev_flags & SVC_XPRT_FLAG_ADDED_RECV)
+		atomic_store_uint8_t(&rec->recv_active, 0);
 
 	XPRT_AUTO_TRACEPOINT(xprt, rearm, TRACE_DEBUG,
 		"Rearm. ev_flags: {}", ev_flags);
@@ -969,12 +972,6 @@ svc_rqst_hook_events(struct rpc_dplx_rec *rec, struct svc_rqst_rec *sr_rec,
 		break;
 	}			/* switch */
 
-	__warnx(TIRPC_DEBUG_FLAG_SVC_RQST,
-		"%s: sv[0] fd %d before ev_sig (sr_rec %p)",
-		__func__, sr_rec->sv[0],
-		sr_rec);
-	ev_sig(sr_rec->sv[0], 0);	/* send wakeup */
-
 	return (code);
 }
 
@@ -988,8 +985,12 @@ svc_rqst_unhook(SVCXPRT *xprt)
 					       SVC_XPRT_FLAG_ADDED_RECV |
 					       SVC_XPRT_FLAG_ADDED_SEND);
 
+	if (rec->xp_fd_send_hooked && rec->xprt.xp_fd_send != RPC_ANYFD)
+		xp_flags |= SVC_XPRT_FLAG_ADDED_SEND;
+
 	/* clear events */
-	if (xp_flags & (SVC_XPRT_FLAG_ADDED_RECV | SVC_XPRT_FLAG_ADDED_SEND))
+	if (sr_rec &&
+	    (xp_flags & (SVC_XPRT_FLAG_ADDED_RECV | SVC_XPRT_FLAG_ADDED_SEND)))
 		(void)svc_rqst_unhook_events(rec, sr_rec, xp_flags);
 }
 
@@ -1010,86 +1011,47 @@ svc_rqst_unreg(struct rpc_dplx_rec *rec, struct svc_rqst_rec *sr_rec)
 	}
 }
 
-void svc_rqst_xprt_send_complete(SVCXPRT *xprt)
-{
-	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
-	struct svc_rqst_rec *sr_rec;
-
-	sr_rec = rec->ev_p;
-
-	if (!sr_rec) {
-		__warnx(TIRPC_DEBUG_FLAG_ERROR,
-			"%s: %p has no attached sr_rec",
-			__func__, xprt);
-		return;
-	}
-
-	(void)svc_rqst_unhook_events(rec, sr_rec, SVC_XPRT_FLAG_ADDED_SEND);
-}
-
 int
-svc_rqst_evchan_write(SVCXPRT *xprt, struct xdr_ioq *xioq, bool has_blocked)
+svc_rqst_evchan_write(SVCXPRT *xprt)
 {
 	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
 	struct svc_rqst_rec *sr_rec;
 	int code;
 
-	__warnx(TIRPC_DEBUG_FLAG_SVC_RQST,
-		"%s: xprt %p xioq %p has_blocked %s",
-		__func__, xprt, xioq, has_blocked ? "TRUE" : "FALSE");
+	rpc_dplx_rli(rec);
 
 	sr_rec = rec->ev_p;
-
-	if (!sr_rec) {
-		__warnx(TIRPC_DEBUG_FLAG_ERROR,
-			"%s: %p has no attached sr_rec",
-			__func__, xprt);
+	if (unlikely(!sr_rec || (xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED))) {
+		rpc_dplx_rui(rec);
 		return (ENOENT);
 	}
 
-	rec->ev_u.epoll.xioq_send = xioq;
-
 #if defined(TIRPC_EPOLL)
 	if (sr_rec->ev_type == SVC_EVENT_EPOLL) {
-		/* For send we need to dup the xprt fd */
-		if (xprt->xp_fd_send == -1) {
-			xprt->xp_fd_send = dup(xprt->xp_fd);
-
-			if (xprt->xp_fd_send< 0) {
+		if (xprt->xp_fd_send == RPC_ANYFD) {
+			xprt->xp_fd_send =
+				fcntl(xprt->xp_fd, F_DUPFD_CLOEXEC, 0);
+			if (unlikely(xprt->xp_fd_send < 0)) {
 				code = errno;
+				xprt->xp_fd_send = RPC_ANYFD;
+				rpc_dplx_rui(rec);
 				__warnx(TIRPC_DEBUG_FLAG_ERROR,
 					"%s: failed duplicating fd (%d)",
 					__func__, code);
 				return (code);
 			}
-
-			__warnx(TIRPC_DEBUG_FLAG_SVC_RQST,
-				"%s: xp_fd_send %d dup of xp_fd %d",
-				__func__, xprt->xp_fd_send, xprt->xp_fd);
 		}
 	}
 #endif
 
-	rpc_dplx_rli(rec);
-
-	/* register on event channel */
-	if (has_blocked) {
+	if (rec->xp_fd_send_hooked) {
 		code = svc_rqst_rearm_events_locked(xprt,
 						    SVC_XPRT_FLAG_ADDED_SEND);
 	} else {
 		code = svc_rqst_hook_events(rec, sr_rec,
 					    SVC_XPRT_FLAG_ADDED_SEND);
-	}
-
-	if (unlikely(code)) {
-		__warnx(TIRPC_DEBUG_FLAG_ERROR,
-			"%s: failed evchan write control (%d)",
-			__func__, code);
-	} else {
-		__warnx(TIRPC_DEBUG_FLAG_SVC_RQST,
-			"%s: create evchan write control fd pair (%d:%d)",
-			__func__,
-			sr_rec->sv[0], sr_rec->sv[1]);
+		if (likely(code == 0))
+			rec->xp_fd_send_hooked = true;
 	}
 
 	rpc_dplx_rui(rec);
@@ -1204,44 +1166,39 @@ svc_rqst_xprt_register(SVCXPRT *newxprt, SVCXPRT *xprt)
  *  need to clear these requests as they are waiting for epoll, which will
  *   never be triggered after destroy as it unregisters all events
  */
-static void clear_requests(struct rpc_dplx_rec *rec) {
+static void clear_requests(struct rpc_dplx_rec *rec)
+{
+	struct poolq_head_s purge_q;
 	struct poolq_entry *have;
-	struct xdr_ioq *xioq;
-	struct timespec ts = {
-		.tv_sec = 0,
-		.tv_nsec = 0,
-	};
-
-	while (atomic_postset_uint16_t_bits(&rec->xprt.xp_flags,
-			SVC_XPRT_FLAG_IOQ_WRITING)
-	       & SVC_XPRT_FLAG_IOQ_WRITING) {
-		nanosleep(&ts, NULL);
-		XPRT_UNIQUE_AUTO_TRACEPOINT(&rec->xprt, ioq_clearing, TRACE_INFO,
-			"xprt is being transmitted by another thread, can't clear");
-	}
-
 	int release_count = 0;
-	mutex_lock(&rec->writeq.qmutex);
-	have = TAILQ_FIRST(&rec->writeq.qh);
-	while(have != NULL) {
-		xioq = _IOQ(have);
-		while (atomic_postset_uint16_t_bits(&(xioq->ioq_s.qflags),
-						    IOQ_FLAG_WORKING)
-		       & IOQ_FLAG_WORKING) {
-			nanosleep(&ts, NULL);
-			/* We can't clear request when it is in work pool */
-		}
 
-		release_count++;
-		TAILQ_REMOVE(&rec->writeq.qh, have, q);
-		XDR_DESTROY(xioq->xdrs);
-		have = TAILQ_FIRST(&rec->writeq.qh);
+	TAILQ_INIT(&purge_q);
+
+	mutex_lock(&rec->writeq.qmutex);
+	if (rec->send_state == SVC_SEND_ACTIVE) {
+		/* Active drain holds owner SVC_REF(xprt) and will purge
+		 * writeq on observing SVC_XPRT_FLAG_DESTROYED.
+		 */
+		mutex_unlock(&rec->writeq.qmutex);
+		return;
 	}
+
+	rec->send_state = SVC_SEND_IDLE;
+	rec->writeq_bytes = 0;
+	rec->writeq.qcount = 0;
+	TAILQ_CONCAT(&purge_q, &rec->writeq.qh, q);
 	mutex_unlock(&rec->writeq.qmutex);
 
-	for(int i = 0; i < release_count; i++) {
-		SVC_RELEASE(&rec->xprt, SVC_RELEASE_FLAG_NONE);
+	while ((have = TAILQ_FIRST(&purge_q)) != NULL) {
+		struct xdr_ioq *xioq = _IOQ(have);
+
+		TAILQ_REMOVE(&purge_q, have, q);
+		XDR_DESTROY(xioq->xdrs);
+		release_count++;
 	}
+
+	for (int i = 0; i < release_count; i++)
+		SVC_RELEASE(&rec->xprt, SVC_RELEASE_FLAG_NONE);
 }
 
 /*
@@ -1254,7 +1211,7 @@ void
 svc_rqst_xprt_unregister(SVCXPRT *xprt, uint32_t flags)
 {
 	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
-	struct svc_rqst_rec *sr_rec = (struct svc_rqst_rec *)rec->ev_p;
+	struct svc_rqst_rec *sr_rec;
 
 	/* Remove from the transport list here (and only here)
 	 * before clearing the registration to ensure other
@@ -1264,16 +1221,15 @@ svc_rqst_xprt_unregister(SVCXPRT *xprt, uint32_t flags)
 		rpc_dplx_rli(rec);
 
 	svc_xprt_clear(xprt);
+	sr_rec = (struct svc_rqst_rec *)rec->ev_p;
+	if (sr_rec)
+		svc_rqst_unreg(rec, sr_rec);
 
 	if (!(flags & RPC_DPLX_LOCKED))
 		rpc_dplx_rui(rec);
 
-	if (!sr_rec) {
-		/* not currently registered */
-		return;
-	}
-	svc_rqst_unreg(rec, sr_rec);
-	clear_requests(rec);
+	if (sr_rec)
+		clear_requests(rec);
 }
 
 #if defined(USE_RPC_RDMA)
@@ -1326,6 +1282,8 @@ svc_rqst_xprt_task_recv(struct work_pool_entry *wpe)
 		 */
 		(void)clock_gettime(CLOCK_MONOTONIC_FAST, &rec->recv.ts);
 		(void)SVC_RECV(&rec->xprt);
+	} else {
+		atomic_store_uint8_t(&rec->recv_active, 0);
 	}
 
 	/* Release the ref taken on the event */
@@ -1563,15 +1521,39 @@ svc_rqst_epoll_event(struct svc_rqst_rec *sr_rec, struct epoll_event *ev)
 tls_dpr:
 #endif
 	if (ev->events & EPOLLIN) {
-		/* This is a RECV event */
+		/* This is a RECV event: mark recv_active before clearing
+		 * SVC_XPRT_FLAG_ADDED_RECV so QoS resume never double-arms.
+		 */
+		atomic_store_uint8_t(&rec->recv_active, 1);
 		ev_flag = SVC_XPRT_FLAG_ADDED_RECV;
 		ioq = &rec->ioq;
 		fun = svc_rqst_xprt_task_recv;
 	} else if (ev->events & EPOLLOUT) {
-		/* This is a SEND event */
-		ev_flag = SVC_XPRT_FLAG_ADDED_SEND;
-		ioq = rec->ev_u.epoll.xioq_send;
-		fun = svc_rqst_xprt_task_send;
+		/* This is a SEND event: dispatch directly to send work pool */
+		xp_flags = atomic_postclear_uint16_t_bits(
+			&rec->xprt.xp_flags, SVC_XPRT_FLAG_ADDED_SEND);
+		if (rec->xprt.xp_refcnt > 1 &&
+		    (xp_flags & SVC_XPRT_FLAG_ADDED_SEND) &&
+		    !(xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
+			mutex_lock(&rec->writeq.qmutex);
+			if (rec->send_state == SVC_SEND_WAIT_EPOLL &&
+			    !TAILQ_EMPTY(&rec->writeq.qh) &&
+			    !(rec->xprt.xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
+				rec->send_state = SVC_SEND_ACTIVE;
+				rec->send_wpe.fun = svc_ioq_send_task;
+				mutex_unlock(&rec->writeq.qmutex);
+				/* Transfer lookup SVC_REF to active send drain */
+				if (unlikely(work_pool_submit(
+						&svc_send_work_pool,
+						&rec->send_wpe) != 0)) {
+					svc_ioq_send_task(&rec->send_wpe);
+				}
+				return NULL;
+			}
+			mutex_unlock(&rec->writeq.qmutex);
+		}
+		SVC_RELEASE(&rec->xprt, SVC_RELEASE_FLAG_NONE);
+		return NULL;
 	} else {
 		XPRT_UNIQUE_AUTO_TRACEPOINT(&rec->xprt, epoll_event, TRACE_INFO,
 			"Unhandled epoll event. ev_flag: {}", ev->events);
@@ -1612,6 +1594,7 @@ tls_dpr:
 		ioq->rec = rec;
 		return ioq;
 	}
+	atomic_store_uint8_t(&rec->recv_active, 0);
 	XPRT_UNIQUE_AUTO_TRACEPOINT(&rec->xprt, epoll_event, TRACE_INFO,
 		"irrelevant epoll event. ev_flag: {}", ev_flag);
 
@@ -1665,15 +1648,26 @@ svc_rqst_epoll_events(struct svc_rqst_rec *sr_rec, int n_events)
 
 	while (ix < n_events) {
 		/* Queue up additional RECV or SEND events */
-		struct xdr_ioq *ioq = svc_rqst_epoll_event(sr_rec,
+		struct xdr_ioq *next_ioq = svc_rqst_epoll_event(sr_rec,
 					    &(sr_rec->ev_u.epoll.events[ix++]));
-		if (ioq)
-			work_pool_submit(&svc_work_pool, &ioq->ioq_wpe);
+		if (next_ioq) {
+			if (unlikely(work_pool_submit(&svc_work_pool,
+						      &next_ioq->ioq_wpe) != 0)) {
+				atomic_clear_uint16_t_bits(
+					&next_ioq->ioq_s.qflags,
+					IOQ_FLAG_WORKING);
+				atomic_store_uint8_t(
+					&next_ioq->rec->recv_active, 0);
+				SVC_RELEASE(&next_ioq->rec->xprt,
+					    SVC_RELEASE_FLAG_NONE);
+			}
+		}
 	}
 
 	/* submit another task to handle events in order */
 	atomic_inc_int32_t(&sr_rec->ev_refcnt);
-	work_pool_submit(&svc_work_pool, &sr_rec->ev_wpe);
+	if (unlikely(work_pool_submit(&svc_work_pool, &sr_rec->ev_wpe) != 0))
+		atomic_dec_int32_t(&sr_rec->ev_refcnt);
 
 	return ioq;
 }
@@ -1803,6 +1797,8 @@ static void svc_rqst_epoll_loop(struct work_pool_entry *wpe)
 			sr_rec->ev_u.epoll.epoll_fd);
 
 		close(sr_rec->ev_u.epoll.epoll_fd);
+		sr_rec->ev_u.epoll.epoll_fd = -1;
+		sr_rec->ev_u.epoll.sv1_added = false;
 		mem_free(sr_rec->ev_u.epoll.events,
 			 sr_rec->ev_u.epoll.max_events *
 			 sizeof(struct epoll_event));
@@ -1871,13 +1867,29 @@ svc_rqst_delete_evchan(uint32_t chan_id)
 
 void svc_rqst_qos_suspend_socket(struct svc_xprt *xprt)
 {
+	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+
+	rpc_dplx_rli(rec);
 	xprt->recv_rearm_allowed = false;
+	rpc_dplx_rui(rec);
 }
 
 void svc_rqst_qos_resume_socket(struct svc_xprt *xprt)
 {
+	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+	int code = 0;
+
+	rpc_dplx_rli(rec);
 	xprt->recv_rearm_allowed = true;
-	if (unlikely(svc_rqst_rearm_events(xprt, SVC_XPRT_FLAG_ADDED_RECV))) {
+	if (!atomic_fetch_uint8_t(&rec->recv_active) &&
+	    !(atomic_fetch_uint16_t(&xprt->xp_flags) &
+	      SVC_XPRT_FLAG_ADDED_RECV)) {
+		code = svc_rqst_rearm_events_locked(xprt,
+						    SVC_XPRT_FLAG_ADDED_RECV);
+	}
+	rpc_dplx_rui(rec);
+
+	if (unlikely(code)) {
 		__warnx(TIRPC_DEBUG_FLAG_ERROR,
 				"%s: %p fd %d svc_rqst_rearm_events failed",
 				__func__, xprt, xprt->xp_fd);

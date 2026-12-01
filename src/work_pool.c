@@ -51,6 +51,7 @@
 #include <misc/abstract_atomic.h>
 #include <misc/portable.h>
 #include <assert.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -309,14 +310,13 @@ work_pool_spawn(struct work_pool *pool)
 int
 work_pool_submit(struct work_pool *pool, struct work_pool_entry *work)
 {
-	int rc = 0;
-
+	pthread_mutex_lock(&pool->pqh.qmutex);
 	if (unlikely(!pool->params.thrd_max)) {
 		/* queue is draining */
-		return (0);
+		pthread_mutex_unlock(&pool->pqh.qmutex);
+		return ESHUTDOWN;
 	}
 
-	pthread_mutex_lock(&pool->pqh.qmutex);
 	/*
 	 * Insert in work queue so that running thread can
 	 * pickup without scheduling.
@@ -333,7 +333,7 @@ work_pool_submit(struct work_pool *pool, struct work_pool_entry *work)
 		assert(pool->pqh.qcount == 0);
 	}
 	pthread_mutex_unlock(&pool->pqh.qmutex);
-	return rc;
+	return 0;
 }
 
 int

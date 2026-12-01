@@ -59,8 +59,6 @@
 
 #define VREC_MAXBUFS 24
 
-static uint64_t next_id;
-
 #if 0				/* jemalloc docs warn about reclaim */
 #define alloc_buffer(size) mem_aligned(0x8, (size))
 #else
@@ -762,7 +760,7 @@ xdr_ioq_setup(struct xdr_ioq *xioq)
 	xdrs->x_base = NULL;
 	xdrs->x_flags = XDR_FLAG_VIO;
 
-	xioq->id = atomic_inc_uint64_t(&next_id);
+	xioq->id = 0;
 }
 
 struct xdr_ioq *

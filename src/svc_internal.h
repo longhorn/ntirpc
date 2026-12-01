@@ -90,6 +90,7 @@ struct svc_params {
 enum xprt_stat svc_request(SVCXPRT *xprt, XDR *xdrs);
 
 extern struct svc_params __svc_params[1];
+extern struct work_pool svc_send_work_pool;
 
 /*
  * The following union is defined just to use SVC_CMSG_SIZE macro for an array
@@ -127,6 +128,7 @@ struct svc_dg_xprt {
 struct svc_vc_xprt {
 	struct rpc_dplx_rec sx_dr;	/* SVCXPRT indexed by fd */
 	int32_t sx_fbtbc;		/* fragment bytes to be consumed */
+	uint32_t sx_reply_avg;		/* relaxed moving avg of reply size */
 };
 #define VC_DR(p) (opr_containerof((p), struct svc_vc_xprt, sx_dr))
 
@@ -189,8 +191,7 @@ void svc_rqst_xprt_unregister(SVCXPRT *, uint32_t);
 void svc_rqst_xprt_unregister_rdma(SVCXPRT *, uint32_t);
 #endif
 
-int svc_rqst_evchan_write(SVCXPRT *, struct xdr_ioq *, bool);
-void svc_rqst_xprt_send_complete(SVCXPRT *);
+int svc_rqst_evchan_write(SVCXPRT *);
 void svc_rqst_unhook(SVCXPRT *);
 
 /* Allow much more space than we really need for a sock name. An IPV4 address

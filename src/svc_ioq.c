@@ -322,192 +322,408 @@ again:
 	return error;
 }
 
-void svc_ioq_write(SVCXPRT *xprt)
+#define SVC_IOQ_BATCH_MAX 32
+#define SVC_IOQ_BATCH_IOV_MAX 128
+#define SVC_IOQ_ASYNC_THRESHOLD (32 * 1024)
+#define SVC_IOQ_INLINE_BUDGET (128 * 1024)
+
+/* Coalesce up to count queued xioq replies into a single sendmsg() syscall.
+ * Returns 0 if all count items completed or partial progress made without
+ * EWOULDBLOCK, EWOULDBLOCK if socket send buffer is full, or < 0 on fatal err.
+ */
+static int
+svc_ioq_flushv_batch(SVCXPRT *xprt, struct xdr_ioq **batch, int count,
+		     size_t *bytes_sent_out, int *completed_out)
 {
-	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
-	struct xdr_ioq *xioq;
-	struct poolq_entry *have;
-	bool destroy_xprt = false;
-	struct timespec ts = {
-		.tv_sec = 0,
-		.tv_nsec = 0,
-	};
-	while (atomic_postset_uint16_t_bits(&xprt->xp_flags,
-				SVC_XPRT_FLAG_IOQ_WRITING)
-		       & SVC_XPRT_FLAG_IOQ_WRITING) {
-			nanosleep(&ts, NULL);
-			if (xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED) {
-				XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, ioq_working, TRACE_INFO,
-					"xprt is being cleared, no need for transmit");
-				return;
-			}
-			XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, ioq_working, TRACE_INFO,
-				"xprt is being transmitted by another thread ");
+	*bytes_sent_out = 0;
+	*completed_out = 0;
 
+#ifdef USE_TLS
+	count = 1;
+#endif
+
+	/* Delegate multi-fragment (>2GiB) or huge-iovec first record to
+	 * single-record svc_ioq_flushv.
+	 */
+	xdr_tail_update(batch[0]->xdrs);
+	uint32_t end0 = XDR_GETPOS(batch[0]->xdrs);
+	uint32_t rem0 = end0 - batch[0]->write_start;
+	uint32_t iov0 = rem0 > 0
+		? XDR_IOVCOUNT(batch[0]->xdrs, batch[0]->write_start, rem0) : 0;
+
+#ifdef USE_TLS
+	if (true) {
+#else
+	if (unlikely(end0 > LAST_FRAG_XDR_UNITS ||
+		     iov0 + 1 > SVC_IOQ_BATCH_IOV_MAX)) {
+#endif
+		uint32_t prev_hdr = batch[0]->frag_hdr_bytes_sent;
+		uint32_t prev_start = batch[0]->write_start;
+		int rc = svc_ioq_flushv(xprt, batch[0]);
+
+		if (rc == 0) {
+			*bytes_sent_out = (sizeof(uint32_t) - prev_hdr) +
+					  (end0 - prev_start);
+			*completed_out = 1;
+		} else if (rc == EWOULDBLOCK) {
+			*bytes_sent_out =
+				(batch[0]->frag_hdr_bytes_sent - prev_hdr) +
+				(batch[0]->write_start - prev_start);
+		}
+		return rc;
 	}
 
-	mutex_lock(&rec->writeq.qmutex);
-	XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_lock, TRACE_DEBUG,
-		"Locked mutex");
+	struct iovec iov[SVC_IOQ_BATCH_IOV_MAX];
+	struct xdr_vio vio[SVC_IOQ_BATCH_IOV_MAX];
+	uint32_t frag_hdrs[SVC_IOQ_BATCH_MAX];
+	uint32_t ends[SVC_IOQ_BATCH_MAX];
+	int total_iov = 0;
+	int used = 0;
 
-	/* Process the xioq from the head of the xprt queue */
-	have = TAILQ_FIRST(&rec->writeq.qh);
+	for (int k = 0; k < count; k++) {
+		struct xdr_ioq *x = batch[k];
 
-	XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_unlock, TRACE_DEBUG,
-		"Unlocking mutex");
-	mutex_unlock(&rec->writeq.qmutex);
+		xdr_tail_update(x->xdrs);
+		uint32_t end = XDR_GETPOS(x->xdrs);
 
-	while (have != NULL) {
-		int rc = 0;
+		if (unlikely(end > LAST_FRAG_XDR_UNITS))
+			break;
 
-		xioq = _IOQ(have);
+		int hdr_needed =
+			(x->frag_hdr_bytes_sent < (int)sizeof(uint32_t)) ? 1 : 0;
+		uint32_t rem = end - x->write_start;
+		uint32_t icnt =
+			rem > 0 ? XDR_IOVCOUNT(x->xdrs, x->write_start, rem) : 0;
 
-		/* Save has blocked before state */
-		bool has_blocked = xioq->has_blocked;
+		if (total_iov + hdr_needed + (int)icnt > SVC_IOQ_BATCH_IOV_MAX)
+			break;
 
-		/* do i/o unlocked */
-		if (svc_work_pool.params.thrd_max
-		 && !(xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
-			/* all systems are go! */
-			rc = svc_ioq_flushv(xprt, xioq);
+		if (hdr_needed) {
+			frag_hdrs[k] = htonl((uint32_t)(end | LAST_FRAG));
+			iov[total_iov].iov_base =
+				((char *)&frag_hdrs[k]) + x->frag_hdr_bytes_sent;
+			iov[total_iov].iov_len =
+				sizeof(uint32_t) - x->frag_hdr_bytes_sent;
+			total_iov++;
 		}
 
-		mutex_lock(&rec->writeq.qmutex);
-		XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_lock,
-			TRACE_DEBUG, "Locked mutex");
-
-		if (rc < 0 || (xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
-			/* IO failed, destroy the XPRT but continue the loop in order to
-			   release resources */
-			__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-				"%s: %p fd %d About to destroy - rc = %d",
-				__func__, xprt, xprt->xp_fd, rc);
-			destroy_xprt = true;
-			XPRT_AUTO_TRACEPOINT(xprt, destroy_xprt,
-				TRACE_INFO, "IO failed, destroy xprt.");
-			mutex_unlock(&rec->writeq.qmutex);
-			break;
-		} else if (rc == EWOULDBLOCK){
-			__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-				"%s: %p fd %d EWOULDBLOCK",
-				__func__, xprt, xprt->xp_fd);
-			/* Add to epoll and stop processing this xprt's queue */
-
-			XPRT_AUTO_TRACEPOINT(
-				xprt, write_would_block,
-				TRACE_DEBUG, "Write got EWOULDBLOCK.");
-
-			svc_rqst_evchan_write(xprt, xioq, has_blocked);
-
-			XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_unlock,
-				TRACE_DEBUG, "Unlocking mutex");
-			mutex_unlock(&rec->writeq.qmutex);
-			break;
-		} else {
-			if (xioq->has_blocked) {
-				__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-					"%s: %p fd %d COMPLETED AFTER BLOCKING",
-					__func__, xprt, xprt->xp_fd);
-
-				XPRT_AUTO_TRACEPOINT(
-					xprt, write_complete_blocked,
-					TRACE_DEBUG, "Write completed after "
-					"blocking.");
-
-				svc_rqst_xprt_send_complete(xprt);
-			} else {
-				__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-					"%s: %p fd %d COMPLETED",
-					__func__, xprt, xprt->xp_fd);
-
-				XPRT_AUTO_TRACEPOINT(
-					xprt, write_completed,
-					TRACE_DEBUG,
-					"Write completed. has_blocked: {}",
-					xioq->has_blocked);
+		if (rem > 0) {
+			if (unlikely(!XDR_FILLBUFS(x->xdrs, x->write_start,
+						   vio, rem))) {
+				__warnx(TIRPC_DEBUG_FLAG_ERROR,
+					"%s() XDR_FILLBUFS failed", __func__);
+				return -1;
+			}
+			for (uint32_t i = 0; i < icnt; i++) {
+				iov[total_iov].iov_base = vio[i].vio_head;
+				iov[total_iov].iov_len = vio[i].vio_length;
+				total_iov++;
 			}
 		}
 
-		/* Dequeue the completed request */
-		TAILQ_REMOVE(&rec->writeq.qh, have, q);
-
-		/* Fetch the next request */
-		have = TAILQ_FIRST(&rec->writeq.qh);
-		mutex_unlock(&rec->writeq.qmutex);
-
-		__warnx(TIRPC_DEBUG_FLAG_SVC_VC,
-			"%s: %p fd %d About to release",
-			__func__, xprt, xprt->xp_fd);
-		SVC_RELEASE(xprt, SVC_RELEASE_FLAG_NONE);
-		XDR_DESTROY(xioq->xdrs);
+		ends[k] = end;
+		used++;
 	}
-	atomic_postclear_uint16_t_bits(&xprt->xp_flags,
-				SVC_XPRT_FLAG_IOQ_WRITING);
 
-	if (destroy_xprt) {
-		SVC_DESTROY(xprt);
+	if (unlikely(total_iov == 0)) {
+		*completed_out = used;
+		return 0;
 	}
+
+	struct msghdr msg;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = iov;
+	msg.msg_iovlen = total_iov;
+
+	ssize_t result;
+	int error;
+
+	do {
+		errno = 0;
+		result = sendmsg(xprt->xp_fd, &msg, MSG_DONTWAIT);
+		error = errno;
+	} while (unlikely(result < 0 && error == EINTR));
+
+	if (unlikely(result < 0)) {
+		if (error == EWOULDBLOCK || error == EAGAIN)
+			return EWOULDBLOCK;
+		return -1;
+	}
+
+	*bytes_sent_out = (size_t)result;
+	size_t rem = (size_t)result;
+	int completed = 0;
+
+	for (int k = 0; k < used; k++) {
+		struct xdr_ioq *x = batch[k];
+		uint32_t end = ends[k];
+		size_t hdr_rem = (x->frag_hdr_bytes_sent < (int)sizeof(uint32_t))
+			? (size_t)(sizeof(uint32_t) - x->frag_hdr_bytes_sent)
+			: 0;
+		size_t body_rem = (size_t)(end - x->write_start);
+
+		if (rem == 0 && (hdr_rem > 0 || body_rem > 0))
+			break;
+
+		if (rem < hdr_rem) {
+			x->frag_hdr_bytes_sent += (int)rem;
+			rem = 0;
+			break;
+		}
+		x->frag_hdr_bytes_sent = sizeof(uint32_t);
+		rem -= hdr_rem;
+
+		if (rem < body_rem) {
+			x->write_start += (uint32_t)rem;
+			rem = 0;
+			break;
+		}
+		x->write_start = end;
+		rem -= body_rem;
+		completed++;
+	}
+
+	*completed_out = completed;
+	return 0;
 }
 
 static void
-svc_ioq_write_callback(struct work_pool_entry *wpe)
+svc_ioq_purge_unlocked(SVCXPRT *xprt, struct poolq_head_s *q)
 {
-	struct xdr_ioq *xioq = opr_containerof(wpe, struct xdr_ioq, ioq_wpe);
+	struct poolq_entry *have;
 
-	svc_ioq_write(xioq->xdrs[0].x_lib[1]);
+	while ((have = TAILQ_FIRST(q)) != NULL) {
+		struct xdr_ioq *xioq = _IOQ(have);
+
+		TAILQ_REMOVE(q, have, q);
+		XDR_DESTROY(xioq->xdrs);
+		SVC_RELEASE(xprt, SVC_RELEASE_FLAG_NONE);
+	}
 }
 
-
-static bool add_ioq_to_write_queue(SVCXPRT *xprt, struct xdr_ioq *xioq) {
+/* Caller holds +1 active-drain owner SVC_REF(xprt) and transitioned
+ * rec->send_state to SVC_SEND_ACTIVE under rec->writeq.qmutex.
+ */
+static void
+svc_ioq_drain(SVCXPRT *xprt, bool from_send_pool)
+{
 	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
-	bool need_processing;
+	struct xdr_ioq *batch[SVC_IOQ_BATCH_MAX];
+	struct poolq_head_s retired_q;
+	size_t inline_sent = 0;
+	int inline_calls = 0;
+	bool destroy_xprt = false;
 
-	XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_lock,
-		TRACE_DEBUG, "Locking mutex");
+	TAILQ_INIT(&retired_q);
+
+	for (;;) {
+		int count = 0;
+		struct poolq_entry *have;
+
+		mutex_lock(&rec->writeq.qmutex);
+
+		if (unlikely((xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED) ||
+			     !svc_work_pool.params.thrd_max)) {
+			TAILQ_CONCAT(&retired_q, &rec->writeq.qh, q);
+			rec->writeq.qcount = 0;
+			rec->writeq_bytes = 0;
+			rec->send_state = SVC_SEND_IDLE;
+			mutex_unlock(&rec->writeq.qmutex);
+			svc_ioq_purge_unlocked(xprt, &retired_q);
+			break;
+		}
+
+		if (TAILQ_EMPTY(&rec->writeq.qh)) {
+			rec->writeq_bytes = 0;
+			rec->send_state = SVC_SEND_IDLE;
+			mutex_unlock(&rec->writeq.qmutex);
+			break;
+		}
+
+		if (!from_send_pool && inline_calls > 0 &&
+		    inline_sent >= SVC_IOQ_INLINE_BUDGET &&
+		    rec->writeq_bytes > SVC_IOQ_ASYNC_THRESHOLD) {
+			rec->send_wpe.fun = svc_ioq_send_task;
+			mutex_unlock(&rec->writeq.qmutex);
+			/* Hand off active-drain owner SVC_REF to send pool */
+			if (likely(work_pool_submit(&svc_send_work_pool,
+						    &rec->send_wpe) == 0)) {
+				return;
+			}
+			from_send_pool = true;
+			continue;
+		}
+
+		TAILQ_FOREACH(have, &rec->writeq.qh, q) {
+			batch[count++] = _IOQ(have);
+			if (count >= SVC_IOQ_BATCH_MAX)
+				break;
+		}
+		mutex_unlock(&rec->writeq.qmutex);
+
+		size_t bytes_sent = 0;
+		int completed = 0;
+		int rc = svc_ioq_flushv_batch(xprt, batch, count,
+					      &bytes_sent, &completed);
+		inline_sent += bytes_sent;
+		inline_calls++;
+
+		mutex_lock(&rec->writeq.qmutex);
+		rec->writeq_bytes = (rec->writeq_bytes > bytes_sent)
+			? (rec->writeq_bytes - bytes_sent) : 0;
+
+		for (int i = 0; i < completed; i++) {
+			have = TAILQ_FIRST(&rec->writeq.qh);
+			if (likely(have != NULL)) {
+				TAILQ_REMOVE(&rec->writeq.qh, have, q);
+				rec->writeq.qcount--;
+				TAILQ_INSERT_TAIL(&retired_q, have, q);
+			}
+		}
+
+		if (unlikely(rc < 0 ||
+			     (xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED))) {
+			if (rc < 0)
+				destroy_xprt = true;
+			TAILQ_CONCAT(&retired_q, &rec->writeq.qh, q);
+			rec->writeq.qcount = 0;
+			rec->writeq_bytes = 0;
+			rec->send_state = SVC_SEND_IDLE;
+			mutex_unlock(&rec->writeq.qmutex);
+			svc_ioq_purge_unlocked(xprt, &retired_q);
+			break;
+		}
+
+		if (rc == EWOULDBLOCK) {
+			int ev_rc = svc_rqst_evchan_write(xprt);
+
+			if (unlikely(ev_rc != 0)) {
+				destroy_xprt = true;
+				TAILQ_CONCAT(&retired_q, &rec->writeq.qh, q);
+				rec->writeq.qcount = 0;
+				rec->writeq_bytes = 0;
+				rec->send_state = SVC_SEND_IDLE;
+				mutex_unlock(&rec->writeq.qmutex);
+				svc_ioq_purge_unlocked(xprt, &retired_q);
+				break;
+			}
+			rec->send_state = SVC_SEND_WAIT_EPOLL;
+			mutex_unlock(&rec->writeq.qmutex);
+			svc_ioq_purge_unlocked(xprt, &retired_q);
+			break;
+		}
+
+		mutex_unlock(&rec->writeq.qmutex);
+		svc_ioq_purge_unlocked(xprt, &retired_q);
+	}
+
+	if (unlikely(destroy_xprt))
+		SVC_DESTROY(xprt);
+
+	SVC_RELEASE(xprt, SVC_RELEASE_FLAG_NONE);
+}
+
+void
+svc_ioq_send_task(struct work_pool_entry *wpe)
+{
+	struct rpc_dplx_rec *rec =
+		opr_containerof(wpe, struct rpc_dplx_rec, send_wpe);
+
+	svc_ioq_drain(&rec->xprt, true);
+}
+
+void
+svc_ioq_write(SVCXPRT *xprt)
+{
+	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+	bool start = false;
+
 	mutex_lock(&rec->writeq.qmutex);
-	if (xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED) {
-		//Queue already cleared, do not add more requests
-		XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_unlock,
-			TRACE_DEBUG, "Unlocking mutex");
+	if (rec->send_state == SVC_SEND_IDLE &&
+	    !TAILQ_EMPTY(&rec->writeq.qh) &&
+	    !(xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
+		rec->send_state = SVC_SEND_ACTIVE;
+		SVC_REF(xprt, SVC_REF_FLAG_NONE);
+		start = true;
+	}
+	mutex_unlock(&rec->writeq.qmutex);
+
+	if (start)
+		svc_ioq_drain(xprt, false);
+}
+
+static void
+add_ioq_to_write_queue(SVCXPRT *xprt, struct xdr_ioq *xioq,
+		       bool *start_drain, bool *offload_async)
+{
+	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+
+	*start_drain = false;
+	*offload_async = false;
+
+	xdr_tail_update(xioq->xdrs);
+	size_t msg_bytes = sizeof(uint32_t) + XDR_GETPOS(xioq->xdrs);
+
+	mutex_lock(&rec->writeq.qmutex);
+	if (unlikely(xprt->xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
 		mutex_unlock(&rec->writeq.qmutex);
 		XDR_DESTROY(xioq->xdrs);
-		return false;
+		return;
 	}
-	SVC_REF(xprt, SVC_REF_FLAG_NONE);
-	need_processing = TAILQ_FIRST(&rec->writeq.qh) == NULL;
-	/* always queue output requests on the duplex record's writeq */
-	TAILQ_INSERT_TAIL(&rec->writeq.qh, &(xioq->ioq_s), q);
 
-	XPRT_UNIQUE_AUTO_TRACEPOINT(xprt, mutex_unlock,
-		TRACE_DEBUG, "Unlocking mutex");
+	SVC_REF(xprt, SVC_REF_FLAG_NONE);
+	TAILQ_INSERT_TAIL(&rec->writeq.qh, &(xioq->ioq_s), q);
+	rec->writeq.qcount++;
+	rec->writeq_bytes += msg_bytes;
+
+	if (rec->send_state == SVC_SEND_IDLE) {
+		rec->send_state = SVC_SEND_ACTIVE;
+		SVC_REF(xprt, SVC_REF_FLAG_NONE);
+		*start_drain = true;
+		*offload_async = (rec->writeq_bytes > SVC_IOQ_ASYNC_THRESHOLD);
+	}
 	mutex_unlock(&rec->writeq.qmutex);
-	return need_processing;
 }
 
 void
 svc_ioq_write_now(SVCXPRT *xprt, struct xdr_ioq *xioq)
 {
-	const bool need_processing = add_ioq_to_write_queue(xprt, xioq);
-	if (need_processing) {
-		svc_ioq_write(xprt);
+	bool start_drain, offload_async;
+
+	add_ioq_to_write_queue(xprt, xioq, &start_drain, &offload_async);
+	if (!start_drain)
+		return;
+
+	/* Offload replies > 32 KiB to svc_send_work_pool so RPC/FSAL worker
+	 * threads immediately return to I/O processing while keeping small
+	 * (<= 32 KiB) uncontended replies inline with zero context switch.
+	 */
+	if (offload_async) {
+		struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+
+		rec->send_wpe.fun = svc_ioq_send_task;
+		if (likely(work_pool_submit(&svc_send_work_pool,
+					    &rec->send_wpe) == 0))
+			return;
 	}
+	svc_ioq_drain(xprt, false);
 }
 
-/*
- * Handle rare case of first output followed by heavy traffic that prevents the
- * original thread from continuing for too long.
- *
- * In the more common case, server traffic will already have begun and this
- * will rapidly queue the output and return.
- */
 void
 svc_ioq_write_submit(SVCXPRT *xprt, struct xdr_ioq *xioq)
 {
-	const bool need_processing = add_ioq_to_write_queue(xprt, xioq);
+	bool start_drain, offload_async;
 
-	if (need_processing) {
-		/* Schedule work to process output for this duplex record. */
-		xioq->ioq_wpe.fun = svc_ioq_write_callback;
-		work_pool_submit(&svc_work_pool, &xioq->ioq_wpe);
+	add_ioq_to_write_queue(xprt, xioq, &start_drain, &offload_async);
+	if (!start_drain)
+		return;
+
+	struct rpc_dplx_rec *rec = REC_XPRT(xprt);
+
+	rec->send_wpe.fun = svc_ioq_send_task;
+	if (unlikely(work_pool_submit(&svc_send_work_pool,
+				      &rec->send_wpe) != 0)) {
+		svc_ioq_drain(xprt, false);
 	}
 }

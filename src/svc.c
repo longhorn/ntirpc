@@ -122,6 +122,7 @@ static struct svc_callout *svc_find(rpcprog_t, rpcvers_t, struct svc_callout **,
 				    char *);
 
 struct work_pool svc_work_pool;
+struct work_pool svc_send_work_pool;
 
 /* Package init function.
  * It is intended that applications which must make use of global state
@@ -224,13 +225,29 @@ svc_init(svc_init_params *params)
 		work_pool_params.thrd_max = work_pool_params.thrd_min +
 					    channels;
 
+	struct work_pool_params send_pool_params = {0,};
+	send_pool_params.thrd_min = 4;
+	send_pool_params.thrd_max = work_pool_params.thrd_max / 2;
+	if (send_pool_params.thrd_max < 16)
+		send_pool_params.thrd_max = 16;
+	if (send_pool_params.thrd_max > 64)
+		send_pool_params.thrd_max = 64;
+	send_pool_params.thr_stack_size = params->thr_stack_size;
+
 	if (update) {
-		if (!work_pool_update(&svc_work_pool, &work_pool_params)) {
+		if (!work_pool_update(&svc_work_pool, &work_pool_params) ||
+		    !work_pool_update(&svc_send_work_pool, &send_pool_params)) {
 			mutex_unlock(&__svc_params->mtx);
 			return false;
 		}
 	} else {
 		if (work_pool_init(&svc_work_pool, "svc_", &work_pool_params)) {
+			mutex_unlock(&__svc_params->mtx);
+			return false;
+		}
+		if (work_pool_init(&svc_send_work_pool, "svc_snd_",
+				   &send_pool_params)) {
+			work_pool_shutdown(&svc_work_pool);
 			mutex_unlock(&__svc_params->mtx);
 			return false;
 		}
@@ -801,7 +818,12 @@ svc_shutdown(u_long flags)
 	/* release request event channels */
 	svc_rqst_shutdown();
 
-	/* release workers after event channels */
+	/* drain dedicated send workers before main work pool (send release may
+	 * submit xprt destroy tasks to svc_work_pool)
+	 */
+	work_pool_shutdown(&svc_send_work_pool);
+
+	/* release workers after event channels and send pool */
 	work_pool_shutdown(&svc_work_pool);
 
 	/* XXX assert quiescent */
